@@ -1,0 +1,15 @@
+# Runtime data written by older versions of Stardew Save Sync.
+# Current versions keep these in %LOCALAPPDATA%\StardewSaveSync instead,
+# so none of them should ever be committed.
+Backups/
+_tmp/
+sync.log
+sync.log.*
+last-transfer.json
+
+# Windows and editor junk
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+*~
