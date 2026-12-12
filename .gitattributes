@@ -5,6 +5,9 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
+# Linux launcher: LF so the shebang works after a Windows checkout.
+*.sh text eol=lf
+
 # Documentation and config: LF.
 *.md text eol=lf
 LICENSE text eol=lf

@@ -3,11 +3,14 @@
     -----------------
     Copies one Stardew Valley farm between this PC and an Android phone over USB ADB.
 
-    Usage (from cmd/PowerShell, or via StardewSaveSync.bat):
+    Usage (from cmd/PowerShell, or via StardewSaveSync.bat on Windows):
         StardewSaveSync.ps1                       # menu; chooses the farm on first run
         StardewSaveSync.ps1 -Mode Push            # force PC -> phone
         StardewSaveSync.ps1 -Mode Pull            # force phone -> PC
         StardewSaveSync.ps1 -Farm "FarmName"      # override the remembered farm for this run
+
+    Linux:
+        ./stardew-save-sync.sh                    # same menu; needs PowerShell 7 (pwsh)
 
     Menu:
         1) Transfer the newest save. The newer of the two copies is detected
@@ -24,9 +27,10 @@
 
     Runtime data:
         Backups, sync.log, last-transfer.json, settings.json, and temporary
-        files are stored in %LOCALAPPDATA%\StardewSaveSync, not beside this
-        script. Files from the old layout are moved there automatically on the
-        next run.
+        files are stored outside the program folder:
+            Windows: %LOCALAPPDATA%\StardewSaveSync
+            Linux:   ~/.local/share/StardewSaveSync (or $XDG_DATA_HOME)
+        Files from the old layout are moved there automatically on the next run.
 
     Safety:
         * Refuses to run while Stardew Valley is open on either device.
@@ -54,24 +58,54 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# PowerShell 5.1 (Windows) and PowerShell 7 (Windows/Linux) are supported.
+# $IsWindows/$IsLinux do not exist on 5.1, so use the runtime platform instead.
+$script:IsWindowsHost = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+
 # Capture the optional -PcSaves override before the default below assigns the
 # same script-scope variable (PowerShell parameters live in script scope too).
 $pcSavesOverride = $PcSaves
 
-$script:ToolDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:ToolDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 # Runtime data (backups, log, last-transfer record, temp files) lives outside
 # the program folder so the script folder can stay clean and read-only.
-$script:DataRoot  = $env:LOCALAPPDATA
-if (-not $script:DataRoot) { $script:DataRoot = $env:APPDATA }
+if ($script:IsWindowsHost) {
+    $script:DataRoot = $env:LOCALAPPDATA
+    if (-not $script:DataRoot) { $script:DataRoot = $env:APPDATA }
+}
+else {
+    $script:DataRoot = $env:XDG_DATA_HOME
+    if (-not $script:DataRoot -and $env:HOME) {
+        $script:DataRoot = Join-Path (Join-Path $env:HOME '.local') 'share'
+    }
+}
 if (-not $script:DataRoot) { $script:DataRoot = $script:ToolDir }
+
 $script:DataDir   = Join-Path $script:DataRoot 'StardewSaveSync'
 $script:LogFile   = Join-Path $script:DataDir 'sync.log'
 $script:BackupDir = Join-Path $script:DataDir 'Backups'
 $script:TransferRecord = Join-Path $script:DataDir 'last-transfer.json'
 $script:SettingsFile   = Join-Path $script:DataDir 'settings.json'
 $script:TmpDir    = Join-Path $script:DataDir '_tmp'
-$script:PcSaves   = Join-Path $env:APPDATA 'StardewValley\Saves'
+
+# Native Linux saves live in the XDG config folder; Windows keeps them in
+# %APPDATA%. Proton/Steam Deck prefixes are not handled - use -PcSaves for those.
+if ($script:IsWindowsHost) {
+    if ($env:APPDATA) {
+        $script:PcSaves = Join-Path (Join-Path $env:APPDATA 'StardewValley') 'Saves'
+    }
+    else {
+        $script:PcSaves = Join-Path (Join-Path $script:ToolDir 'StardewValley') 'Saves'
+    }
+}
+else {
+    $configHome = $env:XDG_CONFIG_HOME
+    if (-not $configHome -and $env:HOME) { $configHome = Join-Path $env:HOME '.config' }
+    if (-not $configHome) { $configHome = Join-Path $script:ToolDir '.config' }
+    $script:PcSaves = Join-Path (Join-Path $configHome 'StardewValley') 'Saves'
+}
+
 $script:Package   = 'com.chucklefish.stardewvalley'
 $script:Adb       = $null
 $script:Serial    = $null
@@ -139,13 +173,14 @@ function Initialize-DataDir {
     if (Test-Path -LiteralPath $recordPath) {
         try {
             $record = Get-Content -LiteralPath $recordPath -Raw -Encoding UTF8 | ConvertFrom-Json
-            $oldPrefix = $script:ToolDir.TrimEnd('\')
-            $newPrefix = $script:DataDir.TrimEnd('\')
+            $sep = [IO.Path]::DirectorySeparatorChar
+            $oldPrefix = $script:ToolDir.TrimEnd([char[]]@('\', '/'))
+            $newPrefix = $script:DataDir.TrimEnd([char[]]@('\', '/'))
             $folder = [string]$record.BackupFolder
 
             if ($record -and $folder -and
                 ($folder -ieq $oldPrefix -or
-                 $folder.StartsWith($oldPrefix + '\', [StringComparison]::OrdinalIgnoreCase))) {
+                 $folder.StartsWith($oldPrefix + $sep, [StringComparison]::OrdinalIgnoreCase))) {
                 $record.BackupFolder = $newPrefix + $folder.Substring($oldPrefix.Length)
                 $record | ConvertTo-Json | Set-Content -LiteralPath $recordPath -Encoding UTF8
             }
@@ -397,17 +432,34 @@ function Select-FarmInteractive {
 function Find-Adb {
     if ($script:AdbPathOverride) { return $script:AdbPathOverride }
 
-    $candidates = @(
-        'C:\platform-tools\adb.exe',
-        (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe')
-    )
+    if ($script:IsWindowsHost) {
+        $candidates = @(
+            'C:\platform-tools\adb.exe',
+            (Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe')
+        )
 
-    foreach ($path in $candidates) {
-        if (Test-Path -LiteralPath $path) { return $path }
+        foreach ($path in $candidates) {
+            if (Test-Path -LiteralPath $path) { return $path }
+        }
+
+        $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
     }
+    else {
+        $candidates = @()
+        if ($env:HOME) {
+            $candidates += (Join-Path (Join-Path $env:HOME 'Android/Sdk/platform-tools') 'adb')
+        }
+        $candidates += '/usr/local/bin/adb'
+        $candidates += '/usr/bin/adb'
 
-    $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
+        foreach ($path in $candidates) {
+            if (Test-Path -LiteralPath $path) { return $path }
+        }
+
+        $cmd = Get-Command adb -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
 
     return $null
 }
@@ -1074,6 +1126,20 @@ function Read-Confirmation {
     return ($answer -eq 'y' -or $answer -eq 'yes')
 }
 
+function Test-PcGameRunning {
+    if ($script:IsWindowsHost) {
+        return [bool](Get-Process -Name 'Stardew Valley', 'StardewValley' -ErrorAction SilentlyContinue)
+    }
+
+    $pgrep = Get-Command pgrep -ErrorAction SilentlyContinue
+    if (-not $pgrep) { return $false }
+
+    # Match the process name only (not the whole command line), so an editor
+    # or shell that merely has the game folder open is not mistaken for the game.
+    & $pgrep.Source -x 'Stardew ?Valley' *> $null
+    return ($LASTEXITCODE -eq 0)
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1102,13 +1168,16 @@ try {
 
     $script:Adb = Find-Adb
     if (-not $script:Adb) {
-        throw "adb.exe was not found. Expected C:\platform-tools\adb.exe. Install Android platform-tools or edit the path in this script."
+        if ($script:IsWindowsHost) {
+            throw "adb.exe was not found. Expected C:\platform-tools\adb.exe. Install Android platform-tools or edit the path in this script."
+        }
+        throw "adb was not found. Install Android platform-tools (for example: sudo apt install adb) or pass -AdbPath."
     }
     Write-SyncLog "Using $($script:Adb)"
 
     Connect-Device
 
-    if (Get-Process -Name 'Stardew Valley' -ErrorAction SilentlyContinue) {
+    if (Test-PcGameRunning) {
         throw 'Stardew Valley is running on this PC. Save and quit the game first.'
     }
 
